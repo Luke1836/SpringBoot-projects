@@ -23,62 +23,63 @@ public class OrderServiceImpl implements OrderService {
         this.orderRepository = orderRepository;
         this.productRepository = productRepository;
     }
+@Override
+@Transactional
+public OrderResponse placeOrder(CreateOrderRequest request) {
 
-    @Override
-    @Transactional
-    public OrderResponse placeOrder(CreateOrderRequest request) {
-        // Aggregate duplicate product IDs so stock is checked against the total requested quantity.
-        Map<Long, Integer> requested = new TreeMap<>();
-        for (OrderItemRequest item : request.getItems()) {
-            requested.merge(item.getProductId(), item.getQuantity(), Integer::sum);
+    CustomerOrder order = new CustomerOrder();
+    BigDecimal orderTotal = BigDecimal.ZERO;
+
+    for (OrderItemRequest item : request.getItems()) {
+
+        // Find the product
+        Product product = productRepository.findById(item.getProductId())
+                .orElseThrow(() -> new ApiException(
+                        HttpStatus.NOT_FOUND,
+                        "PRODUCT_NOT_FOUND",
+                        "Product with ID " + item.getProductId() + " was not found"
+                ));
+
+        int quantity = item.getQuantity();
+
+        // Check stock availability
+        if (product.getStockQty() < quantity) {
+            throw new ApiException(
+                    HttpStatus.CONFLICT,
+                    "INSUFFICIENT_STOCK",
+                    "Insufficient stock for product ID " + product.getId()
+            );
         }
 
-        // Acquire row locks in ascending ID order to reduce deadlock risk.
-        Map<Long, Product> lockedProducts = new LinkedHashMap<>();
-        for (Long productId : requested.keySet()) {
-            productRepository.findByIdForUpdate(productId)
-                    .ifPresent(product -> lockedProducts.put(productId, product));
-        }
+        // Calculate price using the database product price
+        BigDecimal lineTotal = product.getPrice()
+                .multiply(BigDecimal.valueOf(quantity));
 
-        List<Map<String, Object>> problems = new ArrayList<>();
-        for (Map.Entry<Long, Integer> entry : requested.entrySet()) {
-            Long productId = entry.getKey();
-            int quantity = entry.getValue();
-            Product product = lockedProducts.get(productId);
+        orderTotal = orderTotal.add(lineTotal);
 
-            if (product == null) {
-                problems.add(problem(productId, quantity, 0, "PRODUCT_NOT_FOUND"));
-            } else if (!Boolean.TRUE.equals(product.getActive())) {
-                problems.add(problem(productId, quantity, product.getStockQty(), "PRODUCT_INACTIVE"));
-            } else if (product.getStockQty() < quantity) {
-                problems.add(problem(productId, quantity, product.getStockQty(), "INSUFFICIENT_STOCK"));
-            }
-        }
+        // Reduce product stock
+        product.setStockQty(product.getStockQty() - quantity);
 
-        if (!problems.isEmpty()) {
-            throw new ApiException(HttpStatus.CONFLICT, "ORDER_VALIDATION_FAILED",
-                    "One or more items cannot be ordered", problems);
-        }
+        // Create order item
+        OrderItem orderItem = new OrderItem(
+                product.getId(),
+                product.getName(),
+                product.getPrice(),
+                quantity,
+                lineTotal
+        );
 
-        CustomerOrder order = new CustomerOrder(request.getCustomerName().trim());
-        BigDecimal orderTotal = BigDecimal.ZERO;
-
-        for (Map.Entry<Long, Integer> entry : requested.entrySet()) {
-            Product product = lockedProducts.get(entry.getKey());
-            int quantity = entry.getValue();
-            BigDecimal lineTotal = product.getPrice().multiply(BigDecimal.valueOf(quantity));
-            orderTotal = orderTotal.add(lineTotal);
-
-            product.setStockQty(product.getStockQty() - quantity);
-            order.addItem(new OrderItem(product.getId(), product.getName(),
-                    product.getPrice(), quantity, lineTotal));
-        }
-
-        order.setTotal(orderTotal);
-        CustomerOrder saved = orderRepository.saveAndFlush(order);
-        saved.setOrderNumber(String.format("SK-%04d", saved.getId()));
-        return OrderResponse.from(orderRepository.saveAndFlush(saved));
+        order.addItem(orderItem);
     }
+
+    // Set the total order amount
+    order.setTotal(orderTotal);
+
+    // Save the order
+    CustomerOrder savedOrder = orderRepository.save(order);
+
+    return OrderResponse.from(savedOrder);
+}
 
     @Override
     public List<OrderResponse> getOrders() {
@@ -96,37 +97,47 @@ public class OrderServiceImpl implements OrderService {
     }
 
     @Override
-    @Transactional
-    public OrderResponse cancelOrder(Long id) {
-        CustomerOrder order = orderRepository.findByIdForUpdate(id)
-                .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "ORDER_NOT_FOUND",
-                        "Order with ID " + id + " was not found"));
+@Transactional
+public OrderResponse cancelOrder(Long id) {
 
-        if (order.getStatus() == OrderStatus.CANCELLED) {
-            throw new ApiException(HttpStatus.CONFLICT, "ORDER_ALREADY_CANCELLED",
-                    "Order " + id + " has already been cancelled");
-        }
+    // Find the order
+    CustomerOrder order = orderRepository.findById(id)
+            .orElseThrow(() -> new ApiException(
+                    HttpStatus.NOT_FOUND,
+                    "ORDER_NOT_FOUND",
+                    "Order with ID " + id + " was not found"
+            ));
 
-        // Lock products in ascending order before restoring stock.
-        List<Long> productIds = order.getItems().stream()
-                .map(OrderItem::getProductId).distinct().sorted().toList();
-        Map<Long, Product> products = new HashMap<>();
-        for (Long productId : productIds) {
-            productRepository.findByIdForUpdate(productId).ifPresent(p -> products.put(productId, p));
-        }
-
-        for (OrderItem item : order.getItems()) {
-            Product product = products.get(item.getProductId());
-            if (product == null) {
-                throw new ApiException(HttpStatus.CONFLICT, "ORDER_PRODUCT_MISSING",
-                        "Cannot restore stock because a product from this order no longer exists");
-            }
-            product.setStockQty(Math.addExact(product.getStockQty(), item.getQuantity()));
-        }
-
-        order.setStatus(OrderStatus.CANCELLED);
-        return OrderResponse.from(orderRepository.saveAndFlush(order));
+    // Check whether the order is already cancelled
+    if (order.getStatus() == OrderStatus.CANCELLED) {
+        throw new ApiException(
+                HttpStatus.CONFLICT,
+                "ORDER_ALREADY_CANCELLED",
+                "Order has already been cancelled"
+        );
     }
+
+    // Restore stock for each order item
+    for (OrderItem item : order.getItems()) {
+
+        Product product = productRepository.findById(item.getProductId())
+                .orElseThrow(() -> new ApiException(
+                        HttpStatus.NOT_FOUND,
+                        "PRODUCT_NOT_FOUND",
+                        "Product with ID " + item.getProductId() + " was not found"
+                ));
+
+        product.setStockQty(product.getStockQty() + item.getQuantity());
+    }
+
+    // Update order status
+    order.setStatus(OrderStatus.CANCELLED);
+
+    // Save the updated order
+    CustomerOrder updatedOrder = orderRepository.save(order);
+
+    return OrderResponse.from(updatedOrder);
+}
 
     private Map<String, Object> problem(Long productId, int requested, int available, String reason) {
         Map<String, Object> detail = new LinkedHashMap<>();
